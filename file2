@@ -1,0 +1,348 @@
+Port Status Checker
+===================
+Checks whether a TCP port on a given host is open, closed or filtered.
+
+How it works
+------------
+The script performs a TCP connect() to the target port - the same three-way
+handshake a browser does. The operating system's reply tells us the state:
+
+    open      connect() succeeds           -> something is listening
+    closed    connection refused (RST)     -> host is up, nothing listening
+    filtered  no reply before the timeout  -> firewall silently dropping packets
+    unreachable  no route to the host      -> network problem, not a port state
+
+Usage:
+    python port_status_checker.py 127.0.0.1 80
+    python port_status_checker.py example.com 443 --timeout 3
+    python port_status_checker.py 127.0.0.1 22,80,443-445
+    python port_status_checker.py --scan 127.0.0.1 1-1024   # range sweep
+    python port_status_checker.py                            # interactive prompt
+    python port_status_checker.py --version
+
+Library use:
+    from port_status_checker import check_port
+    result = check_port("127.0.0.1", 80)
+    print(result.status)          # 'open' | 'closed' | 'filtered' | ...
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import socket
+import sys
+import time
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+__version__ = "1.0.0"
+
+DEFAULT_TIMEOUT = 2.0
+
+# Names for the ports people check most often. socket.getservbyport() covers
+# the rest via the OS service database.
+COMMON_SERVICES = {
+    20: "ftp-data", 21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp",
+    53: "dns", 67: "dhcp", 80: "http", 110: "pop3", 123: "ntp",
+    135: "msrpc", 137: "netbios-ns", 139: "netbios-ssn", 143: "imap",
+    161: "snmp", 389: "ldap", 443: "https", 445: "microsoft-ds",
+    465: "smtps", 514: "syslog", 587: "submission", 631: "ipp",
+    993: "imaps", 995: "pop3s", 1433: "mssql", 1521: "oracle",
+    2049: "nfs", 3000: "dev-server", 3306: "mysql", 3389: "rdp",
+    5432: "postgresql", 5900: "vnc", 6379: "redis", 8000: "http-alt",
+    8080: "http-proxy", 8443: "https-alt", 9000: "php-fpm", 27017: "mongodb",
+}
+
+OPEN = "open"
+CLOSED = "closed"
+FILTERED = "filtered"
+UNREACHABLE = "unreachable"
+ERROR = "error"
+
+
+# --------------------------------------------------------------------------
+# Result object
+# --------------------------------------------------------------------------
+
+@dataclass
+class PortResult:
+    host: str
+    port: int
+    status: str                       # open | closed | filtered | unreachable | error
+    ip: str | None = None
+    service: str = ""
+    latency_ms: float | None = None
+    detail: str = ""
+
+    @property
+    def is_open(self) -> bool:
+        return self.status == OPEN
+
+    def to_dict(self) -> dict:
+        return {
+            "host": self.host,
+            "ip": self.ip,
+            "port": self.port,
+            "service": self.service,
+            "status": self.status,
+            "latency_ms": None if self.latency_ms is None else round(self.latency_ms, 2),
+            "detail": self.detail,
+        }
+
+    def line(self) -> str:
+        """One aligned row, handy for tables and logs."""
+        latency = f"{self.latency_ms:.1f} ms" if self.latency_ms is not None else "-"
+        return (f"{self.port:<6} {self.service:<12} {self.status:<12} "
+                f"{latency:>10}  {self.detail}").rstrip()
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def service_name(port: int) -> str:
+    """Best-effort service name for a port number."""
+    if port in COMMON_SERVICES:
+        return COMMON_SERVICES[port]
+    try:
+        return socket.getservbyport(port, "tcp")
+    except (OSError, OverflowError, TypeError):
+        return "unknown"
+
+
+def parse_ports(spec: str) -> list[int]:
+    """Turn '22,80,443-445' or 'http,https' into [22, 80, 443, 444, 445]."""
+    ports: list[int] = []
+    for chunk in str(spec).replace(" ", "").split(","):
+        if not chunk:
+            continue
+        if "-" in chunk:
+            start_s, _, end_s = chunk.partition("-")
+            try:
+                start, end = int(start_s), int(end_s)
+            except ValueError:
+                raise ValueError(f"invalid port range {chunk!r}") from None
+            if start > end:
+                start, end = end, start
+            ports.extend(range(start, end + 1))
+        else:
+            try:
+                ports.append(int(chunk))
+            except ValueError:
+                # allow service names such as 'http' or 'ssh'
+                try:
+                    ports.append(socket.getservbyname(chunk, "tcp"))
+                except OSError:
+                    raise ValueError(f"invalid port {chunk!r}") from None
+
+    for p in ports:
+        if not 1 <= p <= 65535:
+            raise ValueError(f"port {p} is out of range (1-65535)")
+    # de-duplicate, keep order
+    return list(dict.fromkeys(ports))
+
+
+def resolve_host(host: str) -> tuple[str | None, str]:
+    """Resolve a hostname. Returns (ip, error_message); ip is None on failure."""
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        return None, f"could not resolve host: {exc.strerror or exc}"
+    except OSError as exc:
+        return None, f"could not resolve host: {exc}"
+    if not infos:
+        return None, "could not resolve host: no addresses returned"
+    # prefer IPv4 for readability, else whatever came first
+    for family, _, _, _, sockaddr in infos:
+        if family == socket.AF_INET:
+            return sockaddr[0], ""
+    return infos[0][4][0], ""
+
+
+# --------------------------------------------------------------------------
+# Core check
+# --------------------------------------------------------------------------
+
+def check_port(host: str, port: int, timeout: float = DEFAULT_TIMEOUT) -> PortResult:
+    """Open a TCP connection to host:port and report what happened.
+
+    Nothing is sent: a successful connect is closed immediately, which is how
+    every port scanner and `nc -z` works.
+    """
+    result = PortResult(host=host, port=port, status=ERROR, service="")
+
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        result.detail = f"invalid port {port!r}"
+        return result
+    result.port = port
+
+    if not 1 <= port <= 65535:
+        result.detail = "port out of range (1-65535)"
+        return result
+
+    result.service = service_name(port)
+
+    ip, resolve_error = resolve_host(host)
+    if ip is None:
+        result.status = ERROR
+        result.detail = resolve_error
+        return result
+    result.ip = ip
+
+    start = time.perf_counter()
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        result.latency_ms = (time.perf_counter() - start) * 1000
+        result.status = OPEN
+        result.detail = "connection accepted"
+    except socket.timeout:
+        result.latency_ms = (time.perf_counter() - start) * 1000
+        result.status = FILTERED
+        result.detail = f"no reply within {timeout:g}s (firewall dropping packets?)"
+    except ConnectionRefusedError:
+        result.latency_ms = (time.perf_counter() - start) * 1000
+        result.status = CLOSED
+        result.detail = "connection refused - host is up, nothing listening"
+    except OSError as exc:
+        result.latency_ms = (time.perf_counter() - start) * 1000
+        if exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH):
+            result.status = UNREACHABLE
+            result.detail = "no route to host"
+        elif exc.errno == errno.ETIMEDOUT:
+            result.status = FILTERED
+            result.detail = f"no reply within {timeout:g}s (firewall dropping packets?)"
+        else:
+            result.status = ERROR
+            result.detail = exc.strerror or str(exc)
+    finally:
+        if sock is not None:
+            sock.close()
+
+    return result
+
+
+def check_ports(host: str, ports: Iterable[int], timeout: float = DEFAULT_TIMEOUT) -> list[PortResult]:
+    """Check several ports on one host and return one result per port."""
+    return [check_port(host, p, timeout=timeout) for p in ports]
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def _print_results(results: Sequence[PortResult], as_json: bool, timeout: float) -> None:
+    import json
+
+    if as_json:
+        payload = [r.to_dict() for r in results]
+        print(json.dumps(payload[0] if len(payload) == 1 else payload, indent=2))
+        return
+
+    first = results[0]
+    print()
+    print(f"Host    : {first.host}" + (f"  ({first.ip})" if first.ip else ""))
+    print(f"Checked : {len(results)} port(s), TCP, timeout {timeout:g}s")
+    print("-" * 78)
+    print(f"{'PORT':<6} {'SERVICE':<12} {'STATUS':<12} {'LATENCY':>10}  DETAIL")
+    print("-" * 78)
+    for r in results:
+        print(r.line())
+    print("-" * 78)
+
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+    summary = ", ".join(f"{n} {status}" for status, n in counts.items())
+    print(f"Summary : {summary}")
+
+    if len(results) > 1:
+        open_ports = [str(r.port) for r in results if r.is_open]
+        print(f"Open    : {', '.join(open_ports) if open_ports else 'none'}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check whether a TCP port on a host is open, closed or filtered.",
+        epilog="examples:\n"
+               "  python port_status_checker.py 127.0.0.1 80\n"
+               "  python port_status_checker.py example.com 443 --timeout 3\n"
+               "  python port_status_checker.py 127.0.0.1 22,80,443-445\n"
+               "  python port_status_checker.py --scan 127.0.0.1 1-1024\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("host", nargs="?", help="hostname or IP address, e.g. 127.0.0.1")
+    parser.add_argument("port", nargs="?", help="port number, service name, list or range")
+    parser.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help=f"seconds to wait for a reply (default {DEFAULT_TIMEOUT:g})")
+    parser.add_argument("--scan", action="store_true",
+                        help="sweep a range quietly and list only open ports")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--version", action="version",
+                        version=f"port_status_checker {__version__}")
+    args = parser.parse_args(argv)
+
+    host, port_spec = args.host, args.port
+
+    # Interactive fallback
+    if host is None:
+        host = input("Host (e.g. 127.0.0.1 or example.com): ").strip()
+    if port_spec is None:
+        port_spec = input("Port (e.g. 80, or 22,80,443-445): ").strip()
+
+    if not host:
+        print("error: no host given", file=sys.stderr)
+        return 2
+    if not port_spec:
+        print("error: no port given", file=sys.stderr)
+        return 2
+
+    try:
+        ports = parse_ports(port_spec)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.timeout <= 0:
+        print("error: timeout must be greater than 0", file=sys.stderr)
+        return 2
+
+    if len(ports) > 256 and not args.scan:
+        print(f"note: checking {len(ports)} ports, this may take a while "
+              f"(use --scan to list only open ports)", file=sys.stderr)
+
+    if args.scan:
+        ip, err = resolve_host(host)
+        if ip is None:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(f"Scanning {host} ({ip}), {len(ports)} TCP port(s)...")
+        open_results = []
+        started = time.perf_counter()
+        for i, port in enumerate(ports, 1):
+            r = check_port(host, port, timeout=args.timeout)
+            if r.is_open:
+                open_results.append(r)
+                print("  " + r.line())
+            if i % 100 == 0:
+                print(f"  ... {i}/{len(ports)} checked", file=sys.stderr)
+        elapsed = time.perf_counter() - started
+        print(f"\nDone in {elapsed:.1f}s. Open ports: "
+              f"{', '.join(str(r.port) for r in open_results) if open_results else 'none'}")
+        return 0
+
+    results = check_ports(host, ports, timeout=args.timeout)
+    _print_results(results, args.json, args.timeout)
+
+    # Exit codes make the script usable in shell conditionals:
+    #   0 = all checked ports open, 1 = at least one not open, 2 = usage/resolve error
+    if any(r.status == ERROR for r in results):
+        return 2
+    return 0 if all(r.is_open for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
